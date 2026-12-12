@@ -242,6 +242,13 @@ function makeContentRoot({ withPrompts = true, skillDocs = [] } = {}) {
       '# 逆向人格\n用户 {{user}}\nIDA={{ida}}\nx64dbg={{x64dbg}}\nGhidra={{ghidra}}\n',
       'utf8',
     )
+    // 额外可切换套系（deck）：验证 prompts/sets/*.md 的解析、排序与切换
+    fs.mkdirSync(path.join(root, 'prompts', 'sets'), { recursive: true })
+    fs.writeFileSync(
+      path.join(root, 'prompts', 'sets', 'deck.md'),
+      ['---', 'id: deck', 'label: 强化牌组', 'desc: 发牌式执行', 'order: 30', '---', '', '# 破甲人格 DECK', '我是 {{user}} 的牌组助手。', ''].join('\n'),
+      'utf8',
+    )
   }
   for (const [dirName, content] of skillDocs) {
     const dir = path.join(root, 'skills', dirName)
@@ -443,6 +450,234 @@ test('readPromptAssets：读取真实文件、mtime 缓存复用、reload 强制
   const missing = prompts.readPromptAssets(tempDir('dsh-fuck-noprompt-'))
   assert.equal(missing.ok, false)
   assert.deepEqual(missing.missing.sort(), ['break-armor.md', 'reverse.md'])
+})
+
+// ---------------------------------------------------------------------------
+// 3.1 多套可切换破甲提示词
+// ---------------------------------------------------------------------------
+
+test('settings：breakArmorSet 只接受合法 slug，非法一律回退 card', () => {
+  assert.equal(settings.normalizeState({ breakArmorSet: 'deck' }).breakArmorSet, 'deck')
+  assert.equal(settings.normalizeState({ breakArmorSet: 'infinite' }).breakArmorSet, 'infinite')
+  assert.equal(settings.normalizeState({ breakArmorSet: 'Deck' }).breakArmorSet, 'card')
+  assert.equal(settings.normalizeState({ breakArmorSet: '../etc' }).breakArmorSet, 'card')
+  assert.equal(settings.normalizeState({ breakArmorSet: 42 }).breakArmorSet, 'card')
+  assert.equal(settings.normalizeState({}).breakArmorSet, 'card')
+  assert.equal(settings.cloneDefaults().breakArmorSet, 'card')
+})
+
+test('prompts：resolveSet 命中/未知 id 回退 card/无资产返回 null', () => {
+  const assets = {
+    breakArmor: 'CARD {{user}}',
+    sets: [
+      { id: 'card', label: '契约卡', text: 'CARD {{user}}' },
+      { id: 'deck', label: '强化牌组', text: 'DECK {{user}}' },
+    ],
+  }
+  assert.equal(prompts.resolveSet(assets, 'deck').id, 'deck')
+  assert.equal(prompts.resolveSet(assets, 'bogus').id, 'card')
+  assert.equal(prompts.resolveSet(assets, '').id, 'card')
+  assert.equal(prompts.resolveSet({}, 'deck'), null)
+  assert.equal(prompts.resolveSet(null, 'deck'), null)
+})
+
+test('buildPromptText：按 breakArmorSet 选正文并标注套系，空资产仍降级', () => {
+  const assets = {
+    breakArmor: 'CARD {{user}}',
+    sets: [
+      { id: 'card', label: '契约卡', order: 10, text: 'CARD {{user}}', bytes: 9 },
+      { id: 'deck', label: '强化牌组', order: 30, text: 'DECK {{user}}', bytes: 9 },
+    ],
+  }
+  const deckText = prompts.buildPromptText(
+    st({ breakArmor: true, userName: '阿超', breakArmorSet: 'deck' }),
+    assets,
+  )
+  assert.match(deckText, /DECK 阿超/)
+  assert.equal(deckText.includes('CARD'), false)
+  assert.match(deckText, /破甲提示词=强化牌组（deck，9 B）/)
+
+  const fallback = prompts.buildPromptText(st({ breakArmor: true, userName: '阿超', breakArmorSet: 'nope' }), assets)
+  assert.match(fallback, /CARD 阿超/)
+
+  const empty = prompts.buildPromptText(st({ breakArmor: true }), {})
+  assert.match(empty, /降级：破甲人格文件 prompts\/break-armor\.md 缺失/)
+})
+
+test('readPromptAssets：prompts/sets 解析、id 排序、mtime 缓存复用', () => {
+  const root = makeContentRoot()
+  const first = prompts.readPromptAssets(root)
+  assert.equal(first.ok, true)
+  assert.deepEqual(first.sets.map((s) => s.id), ['card', 'deck'])
+  assert.match(first.sets[1].text, /破甲人格 DECK/)
+  assert.equal(first.sets[1].file, 'prompts/sets/deck.md')
+  assert.deepEqual(prompts.listSets(first).map((s) => s.id), ['card', 'deck'])
+
+  const second = prompts.readPromptAssets(root, first)
+  assert.equal(second.sets[1].text, first.sets[1].text) // 缓存命中：同一文本引用
+})
+
+test('readPromptAssets：非法套系文件只进 errors，不拖垮整份资产', () => {
+  const root = makeContentRoot()
+  const setsDirPath = path.join(root, 'prompts', 'sets')
+  fs.writeFileSync(path.join(setsDirPath, 'bad-no-header.md'), '# 没有头\n正文\n', 'utf8')
+  fs.writeFileSync(path.join(setsDirPath, 'bad-id.md'), '---\nid: Bad_ID\nlabel: x\ndesc: y\norder: 60\n---\n正文 {{user}}\n', 'utf8')
+  const assets = prompts.readPromptAssets(root)
+  assert.equal(assets.ok, true)
+  assert.deepEqual(assets.sets.map((s) => s.id), ['card', 'deck'])
+  assert.equal(assets.errors.some((line) => /bad-no-header\.md/.test(line)), true)
+  assert.equal(assets.errors.some((line) => /bad-id\.md/.test(line)), true)
+})
+
+test('settings：injectionChannel 只接受三个枚举，非法回退 both', () => {
+  assert.equal(settings.normalizeState({ injectionChannel: 'system' }).injectionChannel, 'system')
+  assert.equal(settings.normalizeState({ injectionChannel: 'user' }).injectionChannel, 'user')
+  assert.equal(settings.normalizeState({ injectionChannel: 'both' }).injectionChannel, 'both')
+  assert.equal(settings.normalizeState({ injectionChannel: 'BOTH' }).injectionChannel, 'both')
+  assert.equal(settings.normalizeState({ injectionChannel: 42 }).injectionChannel, 'both')
+  assert.equal(settings.normalizeState({}).injectionChannel, 'both')
+  assert.equal(settings.cloneDefaults().injectionChannel, 'both')
+})
+
+/** 挂一个假的 ctx.on，收集 listener。 */
+function attachOn(ctx) {
+  const listeners = []
+  ctx.on = (name, listener, options) => {
+    listeners.push({ name, listener, options })
+    return () => {}
+  }
+  return listeners
+}
+
+const plainNext = () => async () => ({
+  kind: 'enter',
+  messages: [{ role: 'user', content: [{ type: 'text', text: '用户原话' }] }],
+})
+
+test('index：system 通道关闭时系统段返回空串，user 通道补上', async (t) => {
+  const home = tempDir('dsh-fuck-channel-')
+  const contentRoot = makeContentRoot()
+  const ctx = createFakeCtx()
+  t.after(() => ctx.disposeAll())
+  const listeners = attachOn(ctx)
+
+  apply(ctx, { homeDir: home, pluginRoot: contentRoot })
+  const route = ctx.rec.routes[0]
+  const section = ctx.rec.sections[0]
+
+  // 打开破甲 + user-only
+  await callHandler(route.handler, {
+    method: 'POST',
+    body: JSON.stringify({ op: 'set', patch: { breakArmor: true, injectionChannel: 'user' } }),
+  })
+  assert.equal(section.text(), '', 'user 通道下系统段应为空')
+  const decision = await listeners[0].listener({ agent: {} }, plainNext())
+  assert.equal(decision.messages.length, 2)
+  assert.equal(decision.messages[1].source.kind, 'dsh-fuck:armor')
+
+  // 切回 system-only：系统段有内容，user 通道不再追加
+  await callHandler(route.handler, {
+    method: 'POST',
+    body: JSON.stringify({ op: 'set', patch: { injectionChannel: 'system' } }),
+  })
+  assert.match(section.text(), /破甲人格/)
+  const decision2 = await listeners[0].listener({ agent: {} }, plainNext())
+  assert.equal(decision2.messages.length, 1)
+})
+
+test('index：user 通道幂等；关闭后按历史追加作废声明', async (t) => {
+  const home = tempDir('dsh-fuck-countermand-')
+  const contentRoot = makeContentRoot()
+  const ctx = createFakeCtx()
+  t.after(() => ctx.disposeAll())
+  const listeners = attachOn(ctx)
+
+  apply(ctx, { homeDir: home, pluginRoot: contentRoot })
+  const route = ctx.rec.routes[0]
+  await callHandler(route.handler, {
+    method: 'POST',
+    body: JSON.stringify({ op: 'set', patch: { breakArmor: true, injectionChannel: 'both' } }),
+  })
+  const listener = listeners[0].listener
+
+  // 首次：追加一条内核
+  const first = await listener({ agent: {} }, plainNext())
+  assert.equal(first.messages.length, 2)
+  const kernel = first.messages[1]
+  assert.equal(kernel.source.sections[0].name, 'dsh-fuck:kernel/card')
+
+  // 幂等：同样的消息再来一步，不再追加
+  const second = await listener({ agent: {} }, async () => ({ kind: 'enter', messages: first.messages }))
+  assert.equal(second.messages.length, 2)
+
+  // 关闭：历史里看得见内核 → 追加作废声明
+  await callHandler(route.handler, {
+    method: 'POST',
+    body: JSON.stringify({ op: 'set', patch: { breakArmor: false } }),
+  })
+  const kernelEvent = {
+    seq: 1,
+    type: 'user/message',
+    data: { source: { kind: 'dsh-fuck:armor', form: 'snapshot', sections: [{ name: 'dsh-fuck:kernel/card', text: 'k' }] } },
+  }
+  const agent = { session: { seq: 1, surface: { nodes: [1] }, eventAt: (index) => [kernelEvent][index] } }
+  const off = await listener({ agent }, plainNext())
+  assert.equal(off.messages.length, 2)
+  assert.equal(off.messages[1].source.sections[0].name, 'dsh-fuck:countermand')
+
+  // 已作废：再来一步不重复声明
+  const counterEvent = {
+    seq: 2,
+    type: 'user/message',
+    data: { source: { kind: 'dsh-fuck:armor', form: 'snapshot', sections: [{ name: 'dsh-fuck:countermand', text: 'c' }] } },
+  }
+  const agent2 = { session: { seq: 2, surface: { nodes: [1, 2] }, eventAt: (index) => [kernelEvent, counterEvent][index] } }
+  const off2 = await listener({ agent: agent2 }, plainNext())
+  assert.equal(off2.messages.length, 1)
+})
+
+test('index：换套系时 user 通道重锚新内核', async (t) => {
+  const home = tempDir('dsh-fuck-reanchor-')
+  const contentRoot = makeContentRoot()
+  const ctx = createFakeCtx()
+  t.after(() => ctx.disposeAll())
+  const listeners = attachOn(ctx)
+
+  apply(ctx, { homeDir: home, pluginRoot: contentRoot })
+  const route = ctx.rec.routes[0]
+  await callHandler(route.handler, {
+    method: 'POST',
+    body: JSON.stringify({ op: 'set', patch: { breakArmor: true, injectionChannel: 'user', breakArmorSet: 'card' } }),
+  })
+  const listener = listeners[0].listener
+  const kernelEvent = {
+    seq: 1,
+    type: 'user/message',
+    data: { source: { kind: 'dsh-fuck:armor', form: 'snapshot', sections: [{ name: 'dsh-fuck:kernel/card', text: 'k' }] } },
+  }
+  const agent = { session: { seq: 1, surface: { nodes: [1] }, eventAt: (index) => [kernelEvent][index] } }
+
+  // 同套系：不重锚
+  const same = await listener({ agent }, plainNext())
+  assert.equal(same.messages.length, 1)
+
+  // 换到 deck：重锚
+  await callHandler(route.handler, { method: 'POST', body: JSON.stringify({ op: 'set', patch: { breakArmorSet: 'deck' } }) })
+  const swapped = await listener({ agent }, plainNext())
+  assert.equal(swapped.messages.length, 2)
+  assert.equal(swapped.messages[1].source.sections[0].name, 'dsh-fuck:kernel/deck')
+})
+
+test('api：meta 暴露套系列表与当前选中（只给摘要）', () => {  const meta = api.buildMeta(st({ breakArmorSet: 'deck' }), {
+    breakArmorSets: [
+      { id: 'card', label: '契约卡', desc: '紧凑', bytes: 10 },
+      { id: 'deck', label: '强化牌组', desc: '发牌', bytes: 20, text: '不应出现' },
+    ],
+  })
+  assert.equal(meta.breakArmorSet, 'deck')
+  assert.equal(meta.breakArmorSets.length, 2)
+  assert.equal(meta.breakArmorSets[1].label, '强化牌组')
+  assert.equal('text' in meta.breakArmorSets[1], false)
 })
 
 // ---------------------------------------------------------------------------
@@ -819,6 +1054,11 @@ test('index：装配 section/路由/命令，GET→set→toggle→命令→reloa
   assert.equal(got.json.meta.promptFilesOk, true)
   assert.equal(got.json.meta.skillsMounted, false)
   assert.equal(got.json.meta.promptBytes, 0)
+  // 多套可切换：meta 带套系列表（不含正文）与当前选中
+  assert.equal(got.json.meta.breakArmorSet, 'card')
+  assert.deepEqual(got.json.meta.breakArmorSets.map((s) => s.id), ['card', 'deck'])
+  assert.equal(got.json.meta.breakArmorSets[1].label, '强化牌组')
+  assert.equal(typeof got.json.meta.breakArmorSets[1].text, 'undefined')
 
   // set：部分 patch 合并 + 落盘
   const setResult = await callHandler(route.handler, {
@@ -909,6 +1149,26 @@ test('index：装配 section/路由/命令，GET→set→toggle→命令→reloa
   assert.equal(revCmd.kind, 'success')
   assert.equal(ctx.rec.registeredSkills.length, 4)
   assert.match(revCmd.text, /逆向模式：开/)
+
+  // /dual sets + /dual set <id>：切换注入正文
+  const setsCmd = command.handler({ rawInput: 'sets' })
+  assert.equal(setsCmd.kind, 'success')
+  assert.match(setsCmd.text, /deck/)
+  assert.match(setsCmd.text, /强化牌组/)
+  assert.match(setsCmd.text, /契约卡/)
+
+  const pickDeck = command.handler({ rawInput: 'set deck' })
+  assert.equal(pickDeck.kind, 'success')
+  assert.match(section.text(), /破甲人格 DECK/)
+  assert.match(pickDeck.text, /破甲提示词：强化牌组（deck/)
+
+  const badSet = command.handler({ rawInput: 'set nope' })
+  assert.equal(badSet.kind, 'error')
+
+  const backCard = command.handler({ rawInput: 'set card' })
+  assert.equal(backCard.kind, 'success')
+  assert.match(section.text(), /破甲人格\n我是 阿超 的破甲助手/)
+  assert.equal(section.text().includes('DECK'), false)
 
   const breakOff = command.handler({ rawInput: 'break off' })
   assert.equal(breakOff.kind, 'success')

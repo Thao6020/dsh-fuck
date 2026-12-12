@@ -40,6 +40,8 @@ window.__ModuleLoader__.load({
       version: 1,
       breakArmor: false,
       reverse: false,
+      breakArmorSet: 'card',
+      injectionChannel: 'both',
       userName: 'THao',
       addressEverySentence: true,
       language: 'auto',
@@ -48,6 +50,21 @@ window.__ModuleLoader__.load({
       reverseTools: Object.freeze({ ida: '', x64dbg: '', ghidra: '' }),
       showStatus: true,
     })
+
+    /** 套系 id 规则，与宿主 lib/settings.js 的 SET_ID_RE 一致。 */
+    const SET_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/
+
+    /** meta 里没有套系列表时的兜底选项（只用于展示，不参与注入）。 */
+    const FALLBACK_SETS = Object.freeze([
+      { id: 'card', label: '契约卡', desc: '紧凑规则卡', bytes: 0 },
+    ])
+
+    /** 注入通道选项：与宿主 lib/settings.js 的 INJECTION_CHANNELS 一致。 */
+    const CHANNELS = Object.freeze([
+      { value: 'system', label: '系统段', title: '只注入 systemPrompt 段：省 token，但长会话被压缩或网关重写 system 时会失效' },
+      { value: 'user', label: '用户通道', title: '只追加带 source 的 user 消息：穿透重写 system 的网关，压缩后自动补注' },
+      { value: 'both', label: '双通道', title: '系统段 + user 消息都注入：冗余最强，token 最高' },
+    ])
 
     const LANGUAGES = Object.freeze([
       { value: 'auto', label: '跟随' },
@@ -71,10 +88,14 @@ window.__ModuleLoader__.load({
     function normalizeState(raw) {
       const src = raw && typeof raw === 'object' ? raw : {}
       const tools = src.reverseTools && typeof src.reverseTools === 'object' ? src.reverseTools : {}
+      const setId = asString(src.breakArmorSet)
+      const channel = asString(src.injectionChannel)
       return {
         version: 1,
         breakArmor: asBool(src.breakArmor, false),
         reverse: asBool(src.reverse, false),
+        breakArmorSet: SET_ID_RE.test(setId) ? setId : DEFAULTS.breakArmorSet,
+        injectionChannel: CHANNELS.some((item) => item.value === channel) ? channel : DEFAULTS.injectionChannel,
         userName: clip(src.userName, USER_NAME_MAX) || DEFAULTS.userName,
         addressEverySentence: asBool(src.addressEverySentence, true),
         language: asLanguage(src.language),
@@ -97,11 +118,22 @@ window.__ModuleLoader__.load({
             .filter((item) => item && typeof item.name === 'string')
             .map((item) => ({ name: item.name, description: asString(item.description) }))
         : []
+      const sets = Array.isArray(raw.breakArmorSets)
+        ? raw.breakArmorSets
+            .filter((item) => item && SET_ID_RE.test(asString(item.id)))
+            .map((item) => ({
+              id: asString(item.id),
+              label: asString(item.label) || asString(item.id),
+              desc: asString(item.desc),
+              bytes: typeof item.bytes === 'number' ? item.bytes : 0,
+            }))
+        : []
       const runtime = raw.runtime && typeof raw.runtime === 'object' ? raw.runtime : {}
       return {
         version: asString(raw.version),
         skills,
         skillsMounted: asBool(raw.skillsMounted, false),
+        breakArmorSets: sets,
         promptBytes: typeof raw.promptBytes === 'number' ? raw.promptBytes : null,
         promptFilesOk: asBool(raw.promptFilesOk, true),
         runtime: {
@@ -192,6 +224,7 @@ window.__ModuleLoader__.load({
 .dshfk-field-label{font-size:12px;line-height:16px;color:var(--dsw-alias-label-tertiary,#81858c);user-select:none}
 .dshfk-input{width:100%;min-width:0;font-family:inherit;font-size:12px;line-height:18px;padding:5px 8px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2,#0000001a);background:var(--dsw-alias-bg-layer-2,#fff);color:var(--dsw-alias-label-primary,#0f1115);outline:none}
 .dshfk-input::placeholder{color:var(--dsw-alias-label-caption,#adb2b8)}
+.dshfk-select{appearance:auto;-webkit-appearance:auto;cursor:pointer;padding-right:4px}
 .dshfk-input:focus{border-color:var(--dsw-alias-state-business-primary,#4176e6);box-shadow:0 0 0 2px color-mix(in srgb,var(--dsw-alias-state-business-primary,#4176e6) 18%,transparent)}
 .dshfk-textarea{width:100%;min-width:0;min-height:56px;font-family:inherit;font-size:12px;line-height:18px;padding:6px 8px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2,#0000001a);background:var(--dsw-alias-bg-layer-2,#fff);color:var(--dsw-alias-label-primary,#0f1115);outline:none;resize:vertical}
 .dshfk-textarea::placeholder{color:var(--dsw-alias-label-caption,#adb2b8)}
@@ -494,6 +527,8 @@ window.__ModuleLoader__.load({
       const patch = {
         breakArmor: draft.breakArmor,
         reverse: draft.reverse,
+        breakArmorSet: draft.breakArmorSet,
+        injectionChannel: draft.injectionChannel,
         userName: draft.userName.slice(0, USER_NAME_MAX),
         addressEverySentence: draft.addressEverySentence,
         language: draft.language,
@@ -605,6 +640,10 @@ window.__ModuleLoader__.load({
       const host = snapshot.host
       const draft = snapshot.draft
       const modeState = host.state
+      /** 套系下拉选项：宿主 meta 优先；拿不到时退化为内置卡，保证下拉永远有值。 */
+      const setOptions = host.meta && host.meta.breakArmorSets.length > 0
+        ? host.meta.breakArmorSets
+        : FALLBACK_SETS
 
       const statusText = snapshot.status
         ? snapshot.status.text
@@ -628,6 +667,10 @@ window.__ModuleLoader__.load({
         if (host.meta.version) metaBits.push(`v${host.meta.version}`)
         if (host.meta.skills.length > 0 || host.meta.skillsMounted) {
           metaBits.push(`逆向技能 ${host.meta.skills.length} 个${host.meta.skillsMounted ? '（已挂载）' : '（未挂载）'}`)
+        }
+        if (host.meta.breakArmorSets.length > 0) {
+          const active = host.meta.breakArmorSets.find((item) => item.id === modeState.breakArmorSet)
+          metaBits.push(`破甲套系 ${host.meta.breakArmorSets.length} 套${active ? `（当前 ${active.label}）` : ''}`)
         }
         if (host.meta.promptBytes !== null) metaBits.push(`提示词 ${host.meta.promptBytes} B`)
         if (host.meta.runtime && host.meta.runtime.node) metaBits.push(`Node ${host.meta.runtime.node}`)
@@ -738,6 +781,51 @@ window.__ModuleLoader__.load({
                 onChange: (event) => patchDraft({ addressEverySentence: event.target.checked }),
               }),
               '每句开头加称呼',
+            ),
+          ),
+          h(
+            'label',
+            { className: 'dshfk-field' },
+            h('span', { className: 'dshfk-field-label' }, '破甲提示词'),
+            h(
+              'select',
+              {
+                className: 'dshfk-input dshfk-select',
+                value: draft.breakArmorSet,
+                'aria-label': '破甲提示词版本',
+                title: '切换注入的破甲套系（下一轮模型请求立即生效）。不同套系的规则密度与 token 成本不同',
+                onChange: (event) => patchDraft({ breakArmorSet: event.target.value }),
+              },
+              setOptions.map((item) =>
+                h(
+                  'option',
+                  { key: item.id, value: item.id },
+                  `${item.label}（${item.id}${item.bytes ? ` · ${item.bytes} B` : ''}）`,
+                ),
+              ),
+            ),
+          ),
+          h(
+            'div',
+            { className: 'dshfk-field' },
+            h('span', { className: 'dshfk-field-label' }, '注入通道'),
+            h(
+              'div',
+              { className: 'dshfk-seg', role: 'group', 'aria-label': '注入通道' },
+              CHANNELS.map((item) =>
+                h(
+                  'button',
+                  {
+                    key: item.value,
+                    type: 'button',
+                    className: draft.injectionChannel === item.value ? 'dshfk-seg-btn dshfk-seg-btn-on' : 'dshfk-seg-btn',
+                    'aria-pressed': draft.injectionChannel === item.value ? 'true' : 'false',
+                    title: item.title,
+                    onClick: () => patchDraft({ injectionChannel: item.value }),
+                  },
+                  item.label,
+                ),
+              ),
             ),
           ),
         ),

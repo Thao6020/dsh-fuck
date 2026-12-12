@@ -18,6 +18,7 @@ import * as settings from './lib/settings.js'
 import * as prompts from './lib/prompts.js'
 import * as skills from './lib/skills.js'
 import * as api from './lib/api.js'
+import * as userChannel from './lib/user-channel.js'
 
 export const name = 'dsh-fuck'
 
@@ -32,6 +33,9 @@ const PLUGIN_ROOT = path.dirname(fileURLToPath(import.meta.url))
 
 /** 模块级活动实例：宿主 reload 重复 apply 时复用，避免重复 section（重名会抛）。 */
 let active = null
+
+/** user 通道正文的长度上限：双通道模式下系统段已有全文，用户段只留重锚用的前缀。 */
+export const USER_CHANNEL_CAP = 12000
 
 /** 两模式都不是纯开关时也要能工作：所有状态变更统一走这里。 */
 export function apply(ctx, config = {}) {
@@ -53,6 +57,8 @@ export function apply(ctx, config = {}) {
   let scanned = skills.scanSkills(pluginRoot, (message) => log.warn(message))
   const skillsState = skills.emptySkillsState()
   let skillsCtx = null
+  /** 宿主读不到 session 历史时的兜底：一个会话只注入一次内核。 */
+  const seenWithoutHistory = new WeakSet()
 
   if (!assets.ok) log.warn(`[dsh-fuck] 提示词文件未就绪（${assets.missing.join(', ') || assets.errors.join('; ')}），注入会走降级文本`)
 
@@ -70,6 +76,7 @@ export function apply(ctx, config = {}) {
       skillsMounted: skillsState.enabled === true && skillsState.ready === true,
       promptBytes,
       promptFilesOk: assets.ok !== false,
+      breakArmorSets: prompts.listSets(assets),
     })
   }
 
@@ -81,6 +88,51 @@ export function apply(ctx, config = {}) {
       log.warn(`[dsh-fuck] 拼装提示词失败：${errorMessage(error)}`)
       return ''
     }
+  }
+
+  // ---- 注入通道（system / user / both） ------------------------------------
+
+  /** 归一化后的通道值；未知值按 system 处理，避免静默丢注入。 */
+  function injectionChannel() {
+    const value = state.injectionChannel
+    return value === 'user' || value === 'both' ? value : 'system'
+  }
+
+  function usesSystemChannel() {
+    return injectionChannel() !== 'user'
+  }
+
+  function usesUserChannel() {
+    return injectionChannel() !== 'system'
+  }
+
+  function currentSetId() {
+    const chosen = prompts.resolveSet(assets, state.breakArmorSet)
+    return chosen && chosen.id ? chosen.id : 'card'
+  }
+
+  /** 系统段的正文：user-only 模式下返回空串（段仍注册，只是不注入）。 */
+  function buildSystemText() {
+    return usesSystemChannel() ? buildPromptTextSafe() : ''
+  }
+
+  /**
+   * user 通道正文。双通道时系统段已有全文，这里截到上限只留重锚前缀，
+   * 避免同一份几万字的套系在两条通道各来一遍。
+   */
+  function buildUserPayload() {
+    let text = ''
+    try {
+      text = prompts.buildUserChannelText(state, assets)
+    } catch (error) {
+      log.warn(`[dsh-fuck] 拼装 user 通道正文失败：${errorMessage(error)}`)
+      return ''
+    }
+    if (!text) return ''
+    if (injectionChannel() === 'both' && text.length > USER_CHANNEL_CAP) {
+      text = `${text.slice(0, USER_CHANNEL_CAP)}\n\n（完整内核已随系统提示词下发，本段仅为重锚前缀。）`
+    }
+    return text
   }
 
   /**
@@ -215,8 +267,57 @@ export function apply(ctx, config = {}) {
     order: 5100,
     // 人格正文里可能出现 {{...}}，不能被宿主的变量插值解释
     interpolate: false,
-    text: () => buildPromptTextSafe(),
+    text: () => buildSystemText(),
   }))
+
+  // ---- user 通道（agent/pre-step 瀑布）------------------------------------
+  //
+  // 机制取自富江破甲：在宿主算好本步消息之后、真正发请求之前，追加一条带
+  // source 标记的 user 消息。好处有三：① 穿透只改 system 的网关；② 模型对
+  // user 消息的服从度高于 system 段；③ 消息被压缩掉之后下一次能自动补注。
+  //
+  // 幂等由可见历史判定（lib/user-channel.js），宿主读不到 session 时退回
+  // WeakSet；关闭破甲时追加一条作废声明，让「关掉」在旧会话里真正生效。
+  ctx.effect(() => {
+    if (typeof ctx.on !== 'function') {
+      log.warn('[dsh-fuck] 宿主不支持 ctx.on，user 通道未启用（系统段照常注入）')
+      return
+    }
+    const listener = async (payload, next) => {
+      // 不拥有这个决策，必须先让宿主算完（含运行时上下文投影）
+      const decision = await next()
+      if (!decision || decision.kind === 'reject') return decision
+      const messages = Array.isArray(decision.messages) ? decision.messages : null
+      if (messages === null) return decision
+      if (!usesUserChannel()) return decision
+
+      const enabled = state.breakArmor === true
+      let plan
+      try {
+        plan = userChannel.planArmorInjection({
+          enabled,
+          setId: currentSetId(),
+          text: enabled ? buildUserPayload() : '',
+          agent: payload && payload.agent,
+          messages,
+          seen: seenWithoutHistory,
+        })
+      } catch (error) {
+        // 注入失败不能把整步请求带崩：退回「本步只带系统段」
+        log.warn(`[dsh-fuck] user 通道注入失败（已跳过本步）：${errorMessage(error)}`)
+        return decision
+      }
+      if (plan.fallbackKey) seenWithoutHistory.add(plan.fallbackKey)
+      if (!plan.extra || plan.extra.length === 0) return decision
+      return { ...decision, messages: [...messages, ...plan.extra] }
+    }
+    try {
+      // prepend：本监听器最后决定消息顺序
+      return ctx.on('agent/pre-step', listener, { prepend: true })
+    } catch (error) {
+      log.warn(`[dsh-fuck] 注册 agent/pre-step 失败：${errorMessage(error)}`)
+    }
+  })
 
   // ---- HTTP API -----------------------------------------------------------
 
@@ -280,8 +381,20 @@ export function apply(ctx, config = {}) {
       : skillsState.enabled === true && skillsState.ready !== true
         ? '技能服务不可用'
         : '未挂载'
+    const chosen = prompts.resolveSet(assets, state.breakArmorSet)
+    const setsText = prompts.listSets(assets)
+      .map((set) => (chosen && set.id === chosen.id ? `[${set.id}]` : set.id))
+      .join(' / ')
+    const channelText = injectionChannel() === 'both'
+      ? 'both（系统段 + user 消息）'
+      : injectionChannel() === 'user'
+        ? 'user（只走 user 消息）'
+        : 'system（只走系统段）'
     return [
       `破甲模式：${state.breakArmor ? '开' : '关'}`,
+      `注入通道：${channelText}`,
+      `破甲提示词：${chosen ? `${chosen.label}（${chosen.id}，${chosen.bytes} B）` : '未加载'}`,
+      `可选套系：${setsText || '（无）'}`,
       `逆向模式：${state.reverse ? '开' : '关'}`,
       `输出语言：${state.language === 'zh' ? '中文' : state.language === 'en' ? 'English' : '跟随用户'}`,
       `称呼：${state.userName}（每句加称呼=${state.addressEverySentence ? '是' : '否'}）`,
@@ -290,12 +403,45 @@ export function apply(ctx, config = {}) {
     ].join('\n')
   }
 
+  /** 列出可选套系（给命令用）。 */
+  function setsText() {
+    const chosen = prompts.resolveSet(assets, state.breakArmorSet)
+    const list = prompts.listSets(assets)
+    if (list.length === 0) return '（没有可用套系，检查 prompts/break-armor.md 与 prompts/sets/）'
+    return list
+      .map((set) => `${chosen && set.id === chosen.id ? '*' : ' '} ${set.id}\t${set.label}\t${set.bytes} B${set.desc ? `\t${set.desc}` : ''}`)
+      .join('\n')
+  }
+
   function handleDualCommand(raw) {
     const tokens = raw.trim().split(/\s+/).filter(Boolean)
     const verb = tokens[0] || ''
     const arg = (tokens[1] || '').toLowerCase()
     try {
       if (!verb || verb === 'status') {
+        return { kind: 'success', text: statusText() }
+      }
+      if (verb === 'sets' || verb === 'list') {
+        return { kind: 'success', text: setsText() }
+      }
+      if (verb === 'set') {
+        if (!arg) {
+          return { kind: 'error', text: `用法：/dual set <id>\n可选：\n${setsText()}` }
+        }
+        if (!prompts.listSets(assets).some((set) => set.id === arg)) {
+          return { kind: 'error', text: `没有这个套系：${arg}\n可选：\n${setsText()}` }
+        }
+        commit({ ...state, breakArmorSet: arg })
+        return { kind: 'success', text: statusText() }
+      }
+      if (verb === 'channel') {
+        if (!arg || !settings.INJECTION_CHANNELS.includes(arg)) {
+          return {
+            kind: 'error',
+            text: `用法：/dual channel system|user|both\n当前：${injectionChannel()}`,
+          }
+        }
+        commit({ ...state, injectionChannel: arg })
         return { kind: 'success', text: statusText() }
       }
       if (verb === 'break' || verb === 'rev') {
@@ -313,7 +459,7 @@ export function apply(ctx, config = {}) {
         commit(settings.cloneDefaults())
         return { kind: 'success', text: `已恢复默认设置。\n${statusText()}` }
       }
-      return { kind: 'error', text: `未知子命令：${verb}\n用法：/dual status | break on|off | rev on|off | reset` }
+      return { kind: 'error', text: `未知子命令：${verb}\n用法：/dual status | sets | set <id> | channel system|user|both | break on|off | rev on|off | reset` }
     } catch (error) {
       return { kind: 'error', text: errorMessage(error) }
     }

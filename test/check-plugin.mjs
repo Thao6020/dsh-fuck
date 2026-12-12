@@ -20,6 +20,10 @@ const DEFAULT_ROOT = resolve(HERE, '..')
 
 const KEBAB = /^[a-z0-9]+(-[a-z0-9]+)*$/
 const MAX_SKILL_BYTES = 256 * 1024
+/** 套系 id 规则，与 lib/settings.js / lib/prompts.js 保持一致。 */
+const SET_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/
+/** 单个提示词文件上限，与 lib/prompts.js 的 MAX_PROMPT_BYTES 一致。 */
+const MAX_PROMPT_BYTES = 512 * 1024
 
 function parseArgs(argv) {
   const options = { root: DEFAULT_ROOT, json: false }
@@ -215,6 +219,56 @@ async function main() {
     const text = readFileSync(spec.file, 'utf8')
     add(`${label} 大小合理`, bytes >= spec.minBytes, `${bytes} bytes`)
     add(`${label} 保留 ${spec.placeholder} 占位符`, text.includes(spec.placeholder))
+  }
+
+  // ---- 可切换破甲套系 prompts/sets/*.md ------------------------------------
+  // 每份必须有 --- 头 + id/label/desc/order，id 合法且不重复，正文 ≥ 600 字节。
+  const setsRoot = join(root, 'prompts', 'sets')
+  if (!existsSync(setsRoot)) {
+    add('prompts/sets/ 目录存在（多套可切换）', false)
+  } else {
+    const files = readdirSync(setsRoot, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && /\.md$/i.test(entry.name))
+      .map((entry) => entry.name)
+      .sort()
+    add('prompts/sets 套系数量 ≥ 3', files.length >= 3, `${files.length} 套`)
+    const ids = new Set()
+    const problems = []
+    for (const name of files) {
+      const abs = join(setsRoot, name)
+      const text = readFileSync(abs, 'utf8')
+      const bytes = statSync(abs).size
+      if (bytes > MAX_PROMPT_BYTES) {
+        problems.push(`${name}: 超过 512KB`)
+        continue
+      }
+      if (!text.startsWith('---')) {
+        problems.push(`${name}: 缺 --- 头`)
+        continue
+      }
+      const close = text.indexOf('\n---', 3)
+      if (close < 0) {
+        problems.push(`${name}: --- 头未闭合`)
+        continue
+      }
+      const head = text.slice(3, close)
+      const field = (key) => {
+        const line = head.split(/\r?\n/).find((item) => item.trim().toLowerCase().startsWith(`${key}:`))
+        return line ? line.slice(line.indexOf(':') + 1).trim() : ''
+      }
+      const id = field('id')
+      if (!SET_ID_RE.test(id)) problems.push(`${name}: id「${id}」非法`)
+      if (ids.has(id)) problems.push(`${name}: id「${id}」重复`)
+      ids.add(id)
+      if (!field('label')) problems.push(`${name}: 缺 label`)
+      if (!field('desc')) problems.push(`${name}: 缺 desc`)
+      if (!field('order')) problems.push(`${name}: 缺 order`)
+      const body = text.slice(close + 4)
+      if (body.trim().length < 200) problems.push(`${name}: 正文过短`)
+      // 原生套系必须带 {{user}}；author-* 是第三方原文，逐字保留，不要求占位符
+      if (!id.startsWith('author-') && !body.includes('{{user}}')) problems.push(`${name}: 缺 {{user}} 占位符`)
+    }
+    add('每个套系文件的头/id/正文合规', problems.length === 0, problems.join('；') || `${files.length} 个通过`)
   }
 
   // ---- skills ------------------------------------------------------------

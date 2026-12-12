@@ -1,8 +1,8 @@
 {
   "name": "dsh-fuck",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "private": false,
-  "description": "插件设置面板：会话内 GUI 开关「破甲」「逆向」两套模式，动态注入提示词与逆向技能。 / Dual-mode console for DeepSeek Harness: in-conversation toggles for no-refusal and reverse-engineering modes.",
+  "description": "插件设置面板：会话内 GUI 开关「破甲」「逆向」两套模式，破甲支持双通道注入（系统段 / user 消息 / 双通道）与多套可切换提示词（原生 5 套 + 作者原文 5 套），动态注入提示词与逆向技能。 / Dual-mode console for DeepSeek Harness: dual-channel jailbreak injection, switchable prompt packs including third-party originals, and reverse-engineering mode.",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -21,7 +21,11 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node test/host.test.mjs",
+    "test": "node test/host.test.mjs && node test/user-channel.test.mjs && node test/client-render.test.mjs && node test/check-plugin.mjs",
+    "test:host": "node test/host.test.mjs",
+    "test:channel": "node test/user-channel.test.mjs",
+    "test:client": "node test/client-render.test.mjs",
+    "check": "node test/check-plugin.mjs",
     "preview": "node test/client-preview.mjs && node test/preview-server.mjs"
   },
   "keywords": [
